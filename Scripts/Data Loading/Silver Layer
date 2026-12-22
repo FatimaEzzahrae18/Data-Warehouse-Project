@@ -1,0 +1,146 @@
+/* STEP 1: create the Silver tables (run when you set up or change them).
+   This DELETES existing data in these tables; the procedure reloads it. */
+IF OBJECT_ID('silver.crm_cust_info', 'U') IS NOT NULL
+DROP TABLE silver.crm_cust_info;
+CREATE TABLE silver.crm_cust_info (
+    cst_id INT, 
+	cst_key NVARCHAR(50),
+	cst_firstname NVARCHAR(50), 
+	cst_lastname NVARCHAR(50),
+    cst_marital_status NVARCHAR(50),
+	cst_gndr NVARCHAR(50), 
+	cst_create_date DATE
+);
+
+IF OBJECT_ID('silver.crm_prd_info', 'U') IS NOT NULL 
+DROP TABLE silver.crm_prd_info;
+CREATE TABLE silver.crm_prd_info (
+    prd_id INT, 
+	cat_id NVARCHAR(50), 
+	prd_key NVARCHAR(50),
+	prd_nm NVARCHAR(100),
+    prd_cost INT,
+	prd_line NVARCHAR(50), 
+	prd_start_dt DATE,
+	prd_end_dt DATE
+);
+
+IF OBJECT_ID('silver.SALES_details', 'U') IS NOT NULL
+DROP TABLE silver.SALES_details;
+CREATE TABLE silver.SALES_details (
+    sls_ord_num NVARCHAR(50), 
+	sls_prd_key NVARCHAR(50),
+	sls_cust_id INT,
+    sls_order_dt DATE,
+	sls_ship_dt DATE, 
+	sls_due_dt DATE,
+    sls_sales INT, 
+	sls_quantity INT, 
+	sls_price INT
+);
+
+IF OBJECT_ID('silver.erp_cust_az12', 'U') IS NOT NULL
+DROP TABLE silver.erp_cust_az12;
+CREATE TABLE silver.erp_cust_az12 (
+cid NVARCHAR(50),
+bdate DATE, 
+gen NVARCHAR(50));
+
+IF OBJECT_ID('silver.erp_loc_a101', 'U') IS NOT NULL
+DROP TABLE silver.erp_loc_a101;
+CREATE TABLE silver.erp_loc_a101 (
+cid NVARCHAR(50),
+cntry NVARCHAR(50));
+
+IF OBJECT_ID('silver.prx_GV_G1V2', 'U') IS NOT NULL
+DROP TABLE silver.prx_GV_G1V2;
+CREATE TABLE silver.prx_GV_G1V2 (
+id NVARCHAR(50), 
+cat NVARCHAR(50),
+subcat NVARCHAR(50), 
+maintenance NVARCHAR(50));
+GO
+
+/* STEP 2: the load procedure */
+CREATE OR ALTER PROCEDURE silver.load_silver AS
+BEGIN
+    PRINT '>> Loading silver.crm_cust_info';
+    TRUNCATE TABLE silver.crm_cust_info;
+    INSERT INTO silver.crm_cust_info
+        (cst_id, cst_key, cst_firstname, cst_lastname, cst_marital_status, cst_gndr, cst_create_date)
+    SELECT cst_id, cst_key, TRIM(cst_firstname), TRIM(cst_lastname),
+        CASE UPPER(TRIM(cst_marital_status)) WHEN 'S' THEN 'Single' WHEN 'M' THEN 'Married' ELSE 'n/a' END,
+        CASE UPPER(TRIM(cst_gndr)) WHEN 'F' THEN 'Female' WHEN 'M' THEN 'Male' ELSE 'n/a' END,
+        cst_create_date
+    FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY cst_id ORDER BY cst_create_date DESC) AS flag_last
+        FROM bronze.crm_cust_info
+        WHERE cst_id IS NOT NULL
+    ) t
+    WHERE flag_last = 1;
+
+    PRINT '>> Loading silver.crm_prd_info';
+    TRUNCATE TABLE silver.crm_prd_info;
+    INSERT INTO silver.crm_prd_info
+        (prd_id, cat_id, prd_key, prd_nm, prd_cost, prd_line, prd_start_dt, prd_end_dt)
+    SELECT prd_id,
+        REPLACE(SUBSTRING(prd_key, 1, 5), '-', '_'),
+        SUBSTRING(prd_key, 7, LEN(prd_key)),
+        prd_nm,
+        ISNULL(prd_cost, 0),
+        CASE UPPER(TRIM(prd_line))
+            WHEN 'M' THEN 'Mountain' WHEN 'R' THEN 'Road'
+            WHEN 'S' THEN 'Other Sales' WHEN 'T' THEN 'Touring' ELSE 'n/a' END,
+        CAST(prd_start_dt AS DATE),
+        DATEADD(day, -1, CAST(LEAD(prd_start_dt) OVER (PARTITION BY prd_key ORDER BY prd_start_dt) AS DATE))
+    FROM bronze.crm_prd_info;
+
+    PRINT '>> Loading silver.SALES_details';
+    TRUNCATE TABLE silver.SALES_details;
+    INSERT INTO silver.SALES_details
+        (sls_ord_num, sls_prd_key, sls_cust_id, sls_order_dt, sls_ship_dt, sls_due_dt,
+         sls_sales, sls_quantity, sls_price)
+    SELECT sls_ord_num, sls_prd_key, sls_cust_id,
+        CASE WHEN LEN(sls_order_dt) != 8 THEN NULL ELSE TRY_CAST(CAST(sls_order_dt AS VARCHAR(8)) AS DATE) END,
+        CASE WHEN LEN(sls_ship_dt)  != 8 THEN NULL ELSE TRY_CAST(CAST(sls_ship_dt  AS VARCHAR(8)) AS DATE) END,
+        CASE WHEN LEN(sls_due_dt)   != 8 THEN NULL ELSE TRY_CAST(CAST(sls_due_dt   AS VARCHAR(8)) AS DATE) END,
+        CASE WHEN sls_sales IS NULL OR sls_sales <= 0
+                  OR sls_sales != sls_quantity * ABS(NULLIF(sls_price, 0))
+             THEN sls_quantity * ABS(NULLIF(sls_price, 0))
+             ELSE sls_sales END,
+        sls_quantity,
+        CASE WHEN sls_price IS NULL OR sls_price = 0 THEN ABS(sls_sales) / NULLIF(sls_quantity, 0)
+             ELSE ABS(sls_price) END
+    FROM bronze.crm_sales_details;
+
+    PRINT '>> Loading silver.erp_cust_az12';
+    TRUNCATE TABLE silver.erp_cust_az12;
+    INSERT INTO silver.erp_cust_az12 (cid, bdate, gen)
+    SELECT
+        CASE WHEN cid LIKE 'NAS%' THEN SUBSTRING(cid, 4, LEN(cid)) ELSE cid END,
+        CASE WHEN bdate > GETDATE() THEN NULL ELSE bdate END,
+        CASE WHEN UPPER(TRIM(gen)) IN ('F', 'FEMALE') THEN 'Female'
+             WHEN UPPER(TRIM(gen)) IN ('M', 'MALE') THEN 'Male'
+             ELSE 'n/a' END
+    FROM bronze.erp_cust_az12;
+
+    PRINT '>> Loading silver.erp_loc_a101';
+    TRUNCATE TABLE silver.erp_loc_a101;
+    INSERT INTO silver.erp_loc_a101 (cid, cntry)
+    SELECT REPLACE(cid, '-', ''),
+        CASE WHEN TRIM(cntry) = 'DE' THEN 'Germany'
+             WHEN TRIM(cntry) IN ('US', 'USA') THEN 'United States'
+             WHEN TRIM(cntry) = '' OR cntry IS NULL THEN 'n/a'
+             ELSE TRIM(cntry) END
+    FROM bronze.erp_loc_a101;
+
+    PRINT '>> Loading silver.prx_GV_G1V2';
+    TRUNCATE TABLE silver.prx_GV_G1V2;
+    INSERT INTO silver.prx_GV_G1V2 (id, cat, subcat, maintenance)
+    SELECT id, cat, subcat, maintenance
+    FROM bronze.prx_GV_G1V2;
+END;
+GO
+
+/* STEP 3: run it */
+EXEC silver.load_silver;
