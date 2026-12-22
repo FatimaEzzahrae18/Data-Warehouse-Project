@@ -1,0 +1,10 @@
+Chdeck Tha data Quality :
+-- Run after loading. Each query should return NO rows.
+SELECT cst_id, COUNT(*) FROM silver.crm_cust_info GROUP BY cst_id HAVING COUNT(*) > 1 OR cst_id IS NULL;
+SELECT * FROM silver.crm_cust_info WHERE cst_firstname != TRIM(cst_firstname) OR cst_lastname != TRIM(cst_lastname);
+SELECT * FROM silver.crm_prd_info WHERE prd_end_dt < prd_start_dt;
+SELECT * FROM silver.SALES_details WHERE sls_sales != sls_quantity * sls_price;
+SELECT * FROM silver.erp_cust_az12 WHERE bdate > GETDATE();
+
+-- Every location id should match a customer key (no rows expected)
+SELECT cid FROM silver.erp_loc_a101 WHERE cid NOT IN (SELECT cst_key FROM silver.crm_cust_info WHERE cst_key IS NOT NULL);
